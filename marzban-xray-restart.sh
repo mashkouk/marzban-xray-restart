@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# marzban-xray-restart: restart the Marzban Xray core on a schedule.
+# marzban-xray-restart: restart the Marzban Xray core.
 #
 # The Telegram bot button runs, inside the live panel process:
 #   config = xray.config.include_db_users()
@@ -12,13 +12,10 @@
 # API, which performs exactly the steps above inside the process that owns xray.
 #
 # Modes:
-#   marzban-xray-restart.sh              restart now
-#   marzban-xray-restart.sh --tick       run only if the interval has passed
-#   marzban-xray-restart.sh --dry-run    like --tick, print the decision only
+#   marzban-xray-restart.sh              restart now (this is what cron calls)
 #   marzban-xray-restart.sh --check      verify panel API and token, no restart
 #
 # Settings live in /etc/default/marzban-xray-restart (written by install.sh):
-#   INTERVAL            schedule, e.g. 40m or 3h (default 1h)
 #   MARZBAN_CONTAINER   docker container name (default marzban-marzban-1)
 #   MARZBAN_API_URL     panel base URL        (default https://127.0.0.1:8443)
 #   MARZBAN_SUDO_USER   admin used to mint    (default: first sudo admin)
@@ -38,22 +35,15 @@ CONTAINER="${MARZBAN_CONTAINER:-marzban-marzban-1}"
 BASE_URL="${MARZBAN_API_URL:-https://127.0.0.1:8443}"
 SUDO_USER="${MARZBAN_SUDO_USER:-}"
 LOG_FILE="${MARZBAN_RESTART_LOG:-/var/log/marzban-xray-restart.log}"
-STATE_DIR="${MARZBAN_RESTART_STATE_DIR:-/var/lib/marzban-xray-restart}"
-STATE_FILE="$STATE_DIR/last-run"
-INTERVAL="${INTERVAL:-1h}"
 
 usage() {
-    sed -n '2,30p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '2,25p' "$0" | sed 's/^# \{0,1\}//'
 }
 
-MODE="restart"
-DRY_RUN=0
 case "${1:-}" in
-    --check)   MODE="check" ;;
-    --tick)    MODE="tick" ;;
-    --dry-run) MODE="tick"; DRY_RUN=1 ;;
+    --check) MODE="check" ;;
     --help|-h) usage; exit 0 ;;
-    "") ;;
+    "") MODE="restart" ;;
     *) echo "unknown argument: $1 (try --help)" >&2; exit 2 ;;
 esac
 
@@ -67,25 +57,7 @@ rotate_log() {
     fi
 }
 
-interval_seconds() {
-    local value="$1" number unit
-    [[ "$value" =~ ^([0-9]+)([mhd])$ ]] || return 1
-    number="${BASH_REMATCH[1]}"
-    unit="${BASH_REMATCH[2]}"
-    case "$unit" in
-        m) echo $((number * 60)) ;;
-        h) echo $((number * 3600)) ;;
-        d) echo $((number * 86400)) ;;
-    esac
-}
-
-INTERVAL_SECONDS="$(interval_seconds "$INTERVAL")" || {
-    log "ERROR invalid INTERVAL '$INTERVAL' (use e.g. 40m or 3h)"
-    echo "invalid INTERVAL '$INTERVAL' (use e.g. 40m or 3h)" >&2
-    exit 1
-}
-
-# One run at a time, even if cron and a manual run overlap.
+# One run at a time, even if two cron entries fire together.
 exec 9>"${MARZBAN_RESTART_LOCK:-/var/lock/marzban-xray-restart.lock}"
 if ! flock -n 9; then
     exit 0
@@ -144,60 +116,21 @@ fi
 BODY="$(mktemp)"
 trap 'rm -f "$BODY"' EXIT
 
-run_restart() {
-    local code
-    code="$(api_call POST /api/core/restart "$BODY")"
+if [[ "$MODE" == "check" ]]; then
+    code="$(api_call GET /api/core "$BODY")"
     if [[ "$code" == "200" ]]; then
-        log "OK restart via $BASE_URL/api/core/restart"
-        return 0
+        echo "OK: $BASE_URL/api/core -> $(cat "$BODY")"
+        exit 0
     fi
-    log "ERROR restart via $BASE_URL/api/core/restart -> HTTP ${code:-000} $(cat "$BODY" 2>/dev/null)"
-    return 1
-}
+    echo "FAIL: $BASE_URL/api/core -> HTTP ${code:-000} $(cat "$BODY" 2>/dev/null)" >&2
+    exit 1
+fi
 
-case "$MODE" in
-    check)
-        code="$(api_call GET /api/core "$BODY")"
-        if [[ "$code" == "200" ]]; then
-            echo "OK: $BASE_URL/api/core -> $(cat "$BODY")"
-            exit 0
-        fi
-        echo "FAIL: $BASE_URL/api/core -> HTTP ${code:-000} $(cat "$BODY" 2>/dev/null)" >&2
-        exit 1
-        ;;
+code="$(api_call POST /api/core/restart "$BODY")"
+if [[ "$code" == "200" ]]; then
+    log "OK restart via $BASE_URL/api/core/restart"
+    exit 0
+fi
 
-    tick)
-        now="$(date +%s)"
-        last=0
-        if [[ -r "$STATE_FILE" ]]; then
-            last="$(cat "$STATE_FILE" 2>/dev/null || echo 0)"
-        fi
-        [[ "$last" =~ ^[0-9]+$ ]] || last=0
-        elapsed=$((now - last))
-
-        if (( last > 0 && elapsed < INTERVAL_SECONDS )); then
-            remaining=$((INTERVAL_SECONDS - elapsed))
-            if (( DRY_RUN )); then
-                echo "not due: next restart in ${remaining}s (interval $INTERVAL)"
-            fi
-            exit 0
-        fi
-
-        if (( DRY_RUN )); then
-            echo "due now: interval $INTERVAL, last run ${elapsed}s ago"
-            exit 0
-        fi
-
-        if run_restart; then
-            mkdir -p "$STATE_DIR"
-            printf '%s\n' "$now" > "$STATE_FILE"
-            exit 0
-        fi
-        exit 1
-        ;;
-
-    restart)
-        run_restart
-        exit $?
-        ;;
-esac
+log "ERROR restart via $BASE_URL/api/core/restart -> HTTP ${code:-000} $(cat "$BODY" 2>/dev/null)"
+exit 1

@@ -3,14 +3,18 @@
 #
 #   bash install.sh
 #   bash install.sh --interval 3h --yes
+#   bash install.sh --interval 40m --print-cron
 #   curl -fsSL https://raw.githubusercontent.com/mashkouk/marzban-xray-restart/main/install.sh | bash
 #
-# It installs:
+# It writes a normal cron schedule, for example:
+#   0 */3 * * *            every 3 hours
+#   0,30 * * * *           every 30 minutes
+#   0,40 0-23/2 * * *      every 40 minutes (second line completes the cycle)
+#
+# Installed files:
 #   /usr/local/bin/marzban-xray-restart.sh
 #   /etc/default/marzban-xray-restart
-#   /etc/cron.d/marzban-xray-restart   (a one-minute tick; the interval is
-#                                       checked inside the script, so values
-#                                       like 40m work exactly)
+#   /etc/cron.d/marzban-xray-restart
 
 set -euo pipefail
 
@@ -21,13 +25,13 @@ RAW_URL="https://raw.githubusercontent.com/${REPO}/${BRANCH}"
 BIN=/usr/local/bin/marzban-xray-restart.sh
 DEFAULTS=/etc/default/marzban-xray-restart
 CRON_FILE=/etc/cron.d/marzban-xray-restart
-STATE_DIR=/var/lib/marzban-xray-restart
 LOG_FILE=/var/log/marzban-xray-restart.log
 
 INTERVAL=""
 CONTAINER="${MARZBAN_CONTAINER:-}"
 API_URL="${MARZBAN_API_URL:-}"
 ASSUME_YES=0
+PRINT_CRON=0
 
 die() { echo "error: $*" >&2; exit 1; }
 
@@ -37,32 +41,127 @@ while [[ $# -gt 0 ]]; do
         -c|--container) CONTAINER="${2:-}"; shift 2 ;;
         -u|--api-url) API_URL="${2:-}"; shift 2 ;;
         -y|--yes) ASSUME_YES=1; shift ;;
+        --print-cron) PRINT_CRON=1; shift ;;
         -h|--help)
-            sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//'
+            sed -n '2,18p' "$0" | sed 's/^# \{0,1\}//'
             exit 0
             ;;
         *) die "unknown argument: $1 (try --help)" ;;
     esac
 done
 
-[[ "${EUID}" -eq 0 ]] || die "run as root (sudo bash install.sh)"
-command -v docker >/dev/null 2>&1 || die "docker is required"
-command -v curl >/dev/null 2>&1 || die "curl is required"
-command -v flock >/dev/null 2>&1 || die "flock is required (util-linux)"
+gcd() {
+    local a="$1" b="$2" t
+    while (( b != 0 )); do
+        t=$((a % b)); a="$b"; b="$t"
+    done
+    echo "$a"
+}
+
+# A classic cron entry can only repeat exactly when the cycle tiles a day.
+# 40m -> 2 hours (3 runs), 45m -> 3 hours, 90m -> 3 hours, 3h -> 8 runs a day.
+schedule_supported() {
+    local M="$1" g L k
+    (( M >= 5 && M <= 1440 )) || return 1
+    g="$(gcd "$M" 60)"
+    L=$((M / g))          # length of the repeating cycle, in hours
+    (( 24 % L == 0 )) || return 1
+    k=$((60 / g))         # runs per cycle; keep the cron file readable
+    (( k <= 12 )) || return 1
+    return 0
+}
+
+format_hours() {
+    local -a sorted=()
+    local count first last step i ok
+    mapfile -t sorted < <(printf '%s\n' "$@" | sort -n -u)
+    count=${#sorted[@]}
+    if (( count == 24 )); then
+        echo '*'
+        return
+    fi
+    if (( count > 2 )); then
+        first=${sorted[0]}
+        last=${sorted[count-1]}
+        step=$((sorted[1] - sorted[0]))
+        ok=1
+        for ((i = 2; i < count; i++)); do
+            if (( sorted[i] - sorted[i-1] != step )); then ok=0; break; fi
+        done
+        if (( ok && step > 0 && first + step * (count - 1) == last )); then
+            echo "${first}-${last}/${step}"
+            return
+        fi
+    fi
+    printf '%s\n' "${sorted[@]}" | paste -sd, -
+}
+
+cron_lines_for() {
+    local M="$1" g L k i t min hour offset h
+    local -A offsets=() groups=()
+    local -a hours=()
+    local hf minutes
+
+    schedule_supported "$M" || return 1
+
+    g="$(gcd "$M" 60)"
+    L=$((M / g))
+    k=$((60 / g))
+
+    for ((i = 0; i < k; i++)); do
+        t=$((i * M))
+        min=$((t % 60))
+        hour=$((t / 60))
+        offsets[$min]+=" $hour"
+    done
+
+    for min in "${!offsets[@]}"; do
+        hours=()
+        for offset in ${offsets[$min]}; do
+            for ((h = offset; h < 24; h += L)); do
+                hours+=("$h")
+            done
+        done
+        hf="$(format_hours "${hours[@]}")"
+        groups[$hf]+=" $min"
+    done
+
+    for hf in "${!groups[@]}"; do
+        minutes="$(printf '%s\n' ${groups[$hf]} | sort -n -u | paste -sd, -)"
+        printf '%s %s * * *\n' "$minutes" "$hf"
+    done | sort -k2,2
+}
+
+format_interval() {
+    local m="$1"
+    if (( m % 60 == 0 )); then
+        echo "$((m / 60))h"
+    elif (( m > 60 )); then
+        echo "$((m / 60))h$((m % 60))m"
+    else
+        echo "${m}m"
+    fi
+}
+
+nearest_supported() {
+    local target="$1" x
+    for ((x = 5; x <= 1440; x++)); do
+        if (( x % 5 == 0 )) && schedule_supported "$x"; then
+            printf '%d %d\n' "$(( x > target ? x - target : target - x ))" "$x"
+        fi
+    done | sort -n -k1,1 -k2,2 | head -n 4 | awk '{print $2}'
+}
 
 # ---------------------------------------------------------------- interval ---
-validate_interval() {
-    local value="$1"
-    [[ "$value" =~ ^([0-9]+)([mhd])$ ]] || return 1
-    local number="${BASH_REMATCH[1]}" unit="${BASH_REMATCH[2]}" seconds
+parse_interval() {
+    local value="$1" number unit
+    [[ "$value" =~ ^([0-9]+)([mh])$ ]] || return 1
+    number="${BASH_REMATCH[1]}"
+    unit="${BASH_REMATCH[2]}"
     case "$unit" in
-        m) seconds=$((number * 60)) ;;
-        h) seconds=$((number * 3600)) ;;
-        d) seconds=$((number * 86400)) ;;
+        m) echo "$number" ;;
+        h) echo $((number * 60)) ;;
     esac
-    (( seconds >= 300 )) || return 1     # never more often than every 5 minutes
-    (( seconds <= 604800 )) || return 1  # and never less than once a week
-    echo "$seconds"
 }
 
 while true; do
@@ -75,16 +174,49 @@ while true; do
         fi
     fi
     INTERVAL="$(echo "$INTERVAL" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')"
-    if INTERVAL_SECONDS="$(validate_interval "$INTERVAL")"; then
-        break
-    fi
-    if [[ -t 0 ]]; then
-        echo "invalid interval '$INTERVAL': use m, h or d, between 5m and 7d (e.g. 40m, 3h)."
-        INTERVAL=""
+
+    if MINUTES="$(parse_interval "$INTERVAL")"; then
+        if (( MINUTES >= 5 && MINUTES <= 1440 )); then
+            if schedule_supported "$MINUTES"; then
+                break
+            fi
+            suggestions="$(nearest_supported "$MINUTES" | while read -r m; do format_interval "$m"; done | paste -sd' ' -)"
+            if [[ -t 0 ]]; then
+                echo "interval '$INTERVAL' has no exact classic cron form."
+                echo "try one of: $suggestions"
+                INTERVAL=""
+                continue
+            fi
+            die "interval '$INTERVAL' has no exact classic cron form; try: $suggestions"
+        else
+            if [[ -t 0 ]]; then
+                echo "interval '$INTERVAL' is out of range (5m to 24h)."
+                INTERVAL=""
+                continue
+            fi
+            die "interval '$INTERVAL' is out of range (5m to 24h)"
+        fi
     else
-        die "invalid interval '$INTERVAL': use m, h or d, between 5m and 7d (e.g. 40m, 3h)"
+        if [[ -t 0 ]]; then
+            echo "invalid interval '$INTERVAL': use minutes or hours, e.g. 40m or 3h."
+            INTERVAL=""
+            continue
+        fi
+        die "invalid interval '$INTERVAL': use minutes or hours, e.g. 40m or 3h"
     fi
 done
+
+SCHEDULE="$(cron_lines_for "$MINUTES")"
+
+if [[ $PRINT_CRON -eq 1 ]]; then
+    echo "$SCHEDULE"
+    exit 0
+fi
+
+[[ "${EUID}" -eq 0 ]] || die "run as root (sudo bash install.sh)"
+command -v docker >/dev/null 2>&1 || die "docker is required"
+command -v curl >/dev/null 2>&1 || die "curl is required"
+command -v flock >/dev/null 2>&1 || die "flock is required (util-linux)"
 
 # ---------------------------------------------------------------- container --
 if [[ -z "$CONTAINER" ]]; then
@@ -123,7 +255,9 @@ case "$api_code" in
 esac
 
 echo
-echo "  interval : $INTERVAL (checked every minute by one cron entry)"
+echo "  interval : $INTERVAL"
+echo "  schedule :"
+while read -r line; do echo "             $line"; done <<< "$SCHEDULE"
 echo "  container: $CONTAINER"
 echo "  panel    : $API_URL"
 echo
@@ -158,17 +292,18 @@ MARZBAN_API_URL="$API_URL"
 EOF
 chmod 644 "$DEFAULTS"
 
-cat > "$CRON_FILE" <<EOF
-# marzban-xray-restart: the script itself decides when the interval is due,
-# so cron ticks every minute and values like 40m stay exact.
-SHELL=/bin/bash
-PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
-* * * * * root $BIN --tick
-EOF
+{
+    echo "# marzban-xray-restart: $INTERVAL"
+    echo "SHELL=/bin/bash"
+    echo "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+    while read -r line; do
+        echo "$line root $BIN"
+    done <<< "$SCHEDULE"
+} > "$CRON_FILE"
 chmod 644 "$CRON_FILE"
 
-install -d -m 755 "$STATE_DIR"
-date +%s > "$STATE_DIR/last-run"
+# the previous version kept a tick state; it is not used any more
+rm -rf /var/lib/marzban-xray-restart
 
 if ! systemctl is-active --quiet cron 2>/dev/null && ! systemctl is-active --quiet crond 2>/dev/null; then
     systemctl start cron 2>/dev/null || systemctl start crond 2>/dev/null || true
@@ -176,15 +311,14 @@ fi
 
 echo "installed. checking the panel API..."
 if "$BIN" --check; then
-    next="$(date -d "+${INTERVAL_SECONDS} seconds" '+%Y-%m-%d %H:%M:%S %Z')"
     cat <<EOF
 
 Done.
-  first scheduled restart: after $INTERVAL (about $next)
-  run now:                 $BIN
-  verify only:             $BIN --check
-  log:                     $LOG_FILE
-  change interval:         edit $DEFAULTS or re-run install.sh
+  schedule now active in $CRON_FILE
+  run now:      $BIN
+  verify only:  $BIN --check
+  log:          $LOG_FILE
+  change it:    edit $DEFAULTS and re-run install.sh
 
 EOF
 else
