@@ -69,20 +69,54 @@ bash install.sh --hours 6 --print-cron
 
 | مورد | مسیر |
 |---|---|
-| اسکریپت | `/usr/local/bin/marzban-xray-restart.sh` |
+| ری‌استارت دستی | `/usr/local/bin/marzban-xray-restart.sh` |
+| حذف | `/usr/local/bin/marzban-xray-restart-uninstall.sh` |
 | تنظیمات | `/etc/default/marzban-xray-restart` |
-| کرون | `/etc/cron.d/marzban-xray-restart` |
+| زمان‌بندی | `/etc/cron.d/marzban-xray-restart` |
 | لاگ | `/var/log/marzban-xray-restart.log` |
 
 ## دستورها
 
+| می‌خواهم… | دستور |
+|---|---|
+| همین حالا ری‌استارت کنم (زمان‌بندی دست نمی‌خورد) | `sudo marzban-xray-restart.sh` |
+| فقط تست کنم پنل و توکن درست‌اند (ری‌استارت نمی‌شود) | `sudo marzban-xray-restart.sh --check` |
+| زمان‌بندی فعلی را ببینم | `cat /etc/cron.d/marzban-xray-restart` |
+| لاگ ری‌استارت‌ها را ببینم | `tail -n 20 /var/log/marzban-xray-restart.log` |
+| بازه را عوض کنم | بخش «تغییر بازه» پایین |
+| کامل حذف کنم | `sudo marzban-xray-restart-uninstall.sh` |
+
+### تغییر بازه
+
+نصب‌کننده را دوباره اجرا کن؛ خودش بازهٔ جدید را می‌پرسد و همان فایل کرون را بازنویسی می‌کند:
+
 ```bash
-sudo marzban-xray-restart.sh          # ری‌استارت فوری
-sudo marzban-xray-restart.sh --check  # فقط تست اتصال و توکن
-sudo bash uninstall.sh                # حذف
+curl -fsSL https://raw.githubusercontent.com/mashkouk/marzban-xray-restart/main/install.sh | sudo bash
 ```
 
-تغییر بازه: نصب‌کننده را دوباره با تعداد ساعت جدید اجرا کن.
+اگر مخزن را روی سرور داری:
+
+```bash
+cd /path/to/marzban-xray-restart
+sudo bash install.sh
+```
+
+بدون پرسش، مثلاً هر ۶ ساعت:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/mashkouk/marzban-xray-restart/main/install.sh | sudo bash -s -- --hours 6 --yes
+```
+
+لازم نیست کرون قدیمی را دستی پاک کنی؛ نصب دوباره آن را جایگزین می‌کند.
+
+### حذف
+
+```bash
+sudo marzban-xray-restart-uninstall.sh          # کرون و فایل‌ها حذف می‌شوند، لاگ می‌ماند
+sudo marzban-xray-restart-uninstall.sh --purge  # لاگ هم پاک می‌شود
+```
+
+این دستور بعد از نصب یک‌خطی هم در دسترس است، چون نصب‌کننده خودش آن را در `/usr/local/bin` می‌گذارد.
 
 ## تشخیص خودکار
 

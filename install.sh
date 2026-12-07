@@ -13,6 +13,7 @@
 #
 # Installed files:
 #   /usr/local/bin/marzban-xray-restart.sh
+#   /usr/local/bin/marzban-xray-restart-uninstall.sh
 #   /etc/default/marzban-xray-restart
 #   /etc/cron.d/marzban-xray-restart
 
@@ -23,6 +24,7 @@ BRANCH="${MARZBAN_RESTART_BRANCH:-main}"
 RAW_URL="https://raw.githubusercontent.com/${REPO}/${BRANCH}"
 
 BIN=/usr/local/bin/marzban-xray-restart.sh
+UNINSTALL_BIN=/usr/local/bin/marzban-xray-restart-uninstall.sh
 DEFAULTS=/etc/default/marzban-xray-restart
 CRON_FILE=/etc/cron.d/marzban-xray-restart
 LOG_FILE=/var/log/marzban-xray-restart.log
@@ -184,6 +186,13 @@ else
     install -m 755 "$tmp" "$BIN"
 fi
 
+if [[ -n "$script_dir" && -f "$script_dir/uninstall.sh" ]]; then
+    install -m 755 "$script_dir/uninstall.sh" "$UNINSTALL_BIN"
+else
+    curl -fsSL "$RAW_URL/uninstall.sh" -o "$tmp"
+    install -m 755 "$tmp" "$UNINSTALL_BIN"
+fi
+
 cat > "$DEFAULTS" <<EOF
 # marzban-xray-restart settings (written by install.sh)
 INTERVAL="${HOURS}h"
@@ -214,10 +223,12 @@ if "$BIN" --check; then
 
 Done.
   schedule now active in $CRON_FILE
-  run now:      $BIN
-  verify only:  $BIN --check
-  log:          $LOG_FILE
-  change it:    re-run install.sh with another number of hours
+  see schedule:  cat $CRON_FILE
+  restart now:   $BIN
+  test only:     $BIN --check
+  see log:       tail -n 20 $LOG_FILE
+  remove:        $UNINSTALL_BIN
+  change hours:  re-run install.sh with --hours N
 
 EOF
 else

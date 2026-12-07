@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Remove marzban-xray-restart from this server.
 #
-#   bash uninstall.sh            remove the schedule and files, keep the log
-#   bash uninstall.sh --purge    also delete the log
+#   sudo marzban-xray-restart-uninstall.sh            remove the schedule and files, keep the log
+#   sudo marzban-xray-restart-uninstall.sh --purge    also delete the log
 
 set -euo pipefail
 
@@ -12,12 +12,13 @@ PURGE=0
 case "${1:-}" in
     --purge) PURGE=1 ;;
     "" ) ;;
-    -h|--help) sed -n '2,8p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '2,5p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "unknown argument: $1" >&2; exit 2 ;;
 esac
 
 rm -f /etc/cron.d/marzban-xray-restart
 rm -f /usr/local/bin/marzban-xray-restart.sh
+rm -f /usr/local/bin/marzban-xray-restart-uninstall.sh
 rm -f /etc/default/marzban-xray-restart
 rm -rf /var/lib/marzban-xray-restart
 
