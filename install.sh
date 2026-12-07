@@ -3,6 +3,7 @@
 #
 #   bash install.sh
 #   bash install.sh --hours 3 --yes
+#   bash install.sh --hours 3 --minute 15 --yes
 #   bash install.sh --hour-interval 3 --print-cron
 #   curl -fsSL https://raw.githubusercontent.com/mashkouk/marzban-xray-restart/main/install.sh | bash
 #
@@ -30,6 +31,7 @@ CRON_FILE=/etc/cron.d/marzban-xray-restart
 LOG_FILE=/var/log/marzban-xray-restart.log
 
 HOURS=""
+MINUTE=0
 CONTAINER="${MARZBAN_CONTAINER:-}"
 API_URL="${MARZBAN_API_URL:-}"
 ASSUME_YES=0
@@ -40,12 +42,13 @@ die() { echo "error: $*" >&2; exit 1; }
 while [[ $# -gt 0 ]]; do
     case "$1" in
         -H|--hours|--hour-interval|-i|--interval) HOURS="${2:-}"; shift 2 ;;
+        -m|--minute) MINUTE="${2:-}"; shift 2 ;;
         -c|--container) CONTAINER="${2:-}"; shift 2 ;;
         -u|--api-url) API_URL="${2:-}"; shift 2 ;;
         -y|--yes) ASSUME_YES=1; shift ;;
         --print-cron) PRINT_CRON=1; shift ;;
         -h|--help)
-            sed -n '2,17p' "$0" | sed 's/^# \{0,1\}//'
+            sed -n '2,18p' "$0" | sed 's/^# \{0,1\}//'
             exit 0
             ;;
         *) die "unknown argument: $1 (try --help)" ;;
@@ -63,10 +66,11 @@ hours_supported() {
 }
 
 cron_for_hours() {
-    case "$1" in
-        1)  echo "0 * * * *" ;;
-        24) echo "0 0 * * *" ;;
-        *)  echo "0 */$1 * * *" ;;
+    local hours="$1" minute="$2"
+    case "$hours" in
+        1)  echo "$minute * * * *" ;;
+        24) echo "$minute 0 * * *" ;;
+        *)  echo "$minute */$hours * * *" ;;
     esac
 }
 
@@ -110,7 +114,15 @@ while true; do
     break
 done
 
-SCHEDULE="$(cron_for_hours "$HOURS")"
+if [[ ! "$MINUTE" =~ ^[0-9]+$ ]]; then
+    die "invalid minute '$MINUTE': use 0 to 59"
+fi
+MINUTE=$((10#$MINUTE))
+if (( MINUTE < 0 || MINUTE > 59 )); then
+    die "invalid minute '$MINUTE': use 0 to 59"
+fi
+
+SCHEDULE="$(cron_for_hours "$HOURS" "$MINUTE")"
 
 if [[ $PRINT_CRON -eq 1 ]]; then
     echo "$SCHEDULE"
@@ -160,7 +172,7 @@ esac
 
 echo
 echo "  interval : every $HOURS hour(s)"
-echo "  schedule : $SCHEDULE"
+echo "  schedule : $SCHEDULE  (minute $MINUTE of the hour)"
 echo "  container: $CONTAINER"
 echo "  panel    : $API_URL"
 echo
@@ -196,6 +208,7 @@ fi
 cat > "$DEFAULTS" <<EOF
 # marzban-xray-restart settings (written by install.sh)
 INTERVAL="${HOURS}h"
+MINUTE="$MINUTE"
 MARZBAN_CONTAINER="$CONTAINER"
 MARZBAN_API_URL="$API_URL"
 #MARZBAN_SUDO_USER=panahi
@@ -203,7 +216,7 @@ EOF
 chmod 644 "$DEFAULTS"
 
 cat > "$CRON_FILE" <<EOF
-# marzban-xray-restart: every ${HOURS}h
+# marzban-xray-restart: every ${HOURS}h at minute ${MINUTE}
 SHELL=/bin/bash
 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 $SCHEDULE root $BIN
