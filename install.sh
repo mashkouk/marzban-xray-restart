@@ -2,14 +2,14 @@
 # Interactive installer for marzban-xray-restart.
 #
 #   bash install.sh
-#   bash install.sh --interval 3h --yes
-#   bash install.sh --interval 40m --print-cron
+#   bash install.sh --hours 3 --yes
+#   bash install.sh --hour-interval 3 --print-cron
 #   curl -fsSL https://raw.githubusercontent.com/mashkouk/marzban-xray-restart/main/install.sh | bash
 #
-# It writes a normal cron schedule, for example:
-#   0 */3 * * *            every 3 hours
-#   0,30 * * * *           every 30 minutes
-#   0,40 0-23/2 * * *      every 40 minutes (second line completes the cycle)
+# It asks how many hours between restarts and writes a normal cron schedule:
+#   1h  -> 0 * * * *
+#   3h  -> 0 */3 * * *
+#   24h -> 0 0 * * *
 #
 # Installed files:
 #   /usr/local/bin/marzban-xray-restart.sh
@@ -27,7 +27,7 @@ DEFAULTS=/etc/default/marzban-xray-restart
 CRON_FILE=/etc/cron.d/marzban-xray-restart
 LOG_FILE=/var/log/marzban-xray-restart.log
 
-INTERVAL=""
+HOURS=""
 CONTAINER="${MARZBAN_CONTAINER:-}"
 API_URL="${MARZBAN_API_URL:-}"
 ASSUME_YES=0
@@ -37,176 +37,78 @@ die() { echo "error: $*" >&2; exit 1; }
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
-        -i|--interval) INTERVAL="${2:-}"; shift 2 ;;
+        -H|--hours|--hour-interval|-i|--interval) HOURS="${2:-}"; shift 2 ;;
         -c|--container) CONTAINER="${2:-}"; shift 2 ;;
         -u|--api-url) API_URL="${2:-}"; shift 2 ;;
         -y|--yes) ASSUME_YES=1; shift ;;
         --print-cron) PRINT_CRON=1; shift ;;
         -h|--help)
-            sed -n '2,18p' "$0" | sed 's/^# \{0,1\}//'
+            sed -n '2,17p' "$0" | sed 's/^# \{0,1\}//'
             exit 0
             ;;
         *) die "unknown argument: $1 (try --help)" ;;
     esac
 done
 
-gcd() {
-    local a="$1" b="$2" t
-    while (( b != 0 )); do
-        t=$((a % b)); a="$b"; b="$t"
-    done
-    echo "$a"
-}
+ALLOWED_HOURS="1 2 3 4 6 8 12 24"
 
-# A classic cron entry can only repeat exactly when the cycle tiles a day.
-# 40m -> 2 hours (3 runs), 45m -> 3 hours, 90m -> 3 hours, 3h -> 8 runs a day.
-schedule_supported() {
-    local M="$1" g L k
-    (( M >= 5 && M <= 1440 )) || return 1
-    g="$(gcd "$M" 60)"
-    L=$((M / g))          # length of the repeating cycle, in hours
-    (( 24 % L == 0 )) || return 1
-    k=$((60 / g))         # runs per cycle; keep the cron file readable
-    (( k <= 12 )) || return 1
-    return 0
-}
-
-format_hours() {
-    local -a sorted=()
-    local count first last step i ok
-    mapfile -t sorted < <(printf '%s\n' "$@" | sort -n -u)
-    count=${#sorted[@]}
-    if (( count == 24 )); then
-        echo '*'
-        return
-    fi
-    if (( count > 2 )); then
-        first=${sorted[0]}
-        last=${sorted[count-1]}
-        step=$((sorted[1] - sorted[0]))
-        ok=1
-        for ((i = 2; i < count; i++)); do
-            if (( sorted[i] - sorted[i-1] != step )); then ok=0; break; fi
-        done
-        if (( ok && step > 0 && first + step * (count - 1) == last )); then
-            echo "${first}-${last}/${step}"
-            return
-        fi
-    fi
-    printf '%s\n' "${sorted[@]}" | paste -sd, -
-}
-
-cron_lines_for() {
-    local M="$1" g L k i t min hour offset h
-    local -A offsets=() groups=()
-    local -a hours=()
-    local hf minutes
-
-    schedule_supported "$M" || return 1
-
-    g="$(gcd "$M" 60)"
-    L=$((M / g))
-    k=$((60 / g))
-
-    for ((i = 0; i < k; i++)); do
-        t=$((i * M))
-        min=$((t % 60))
-        hour=$((t / 60))
-        offsets[$min]+=" $hour"
-    done
-
-    for min in "${!offsets[@]}"; do
-        hours=()
-        for offset in ${offsets[$min]}; do
-            for ((h = offset; h < 24; h += L)); do
-                hours+=("$h")
-            done
-        done
-        hf="$(format_hours "${hours[@]}")"
-        groups[$hf]+=" $min"
-    done
-
-    for hf in "${!groups[@]}"; do
-        minutes="$(printf '%s\n' ${groups[$hf]} | sort -n -u | paste -sd, -)"
-        printf '%s %s * * *\n' "$minutes" "$hf"
-    done | sort -k2,2
-}
-
-format_interval() {
-    local m="$1"
-    if (( m % 60 == 0 )); then
-        echo "$((m / 60))h"
-    elif (( m > 60 )); then
-        echo "$((m / 60))h$((m % 60))m"
-    else
-        echo "${m}m"
-    fi
-}
-
-nearest_supported() {
-    local target="$1" x
-    for ((x = 5; x <= 1440; x++)); do
-        if (( x % 5 == 0 )) && schedule_supported "$x"; then
-            printf '%d %d\n' "$(( x > target ? x - target : target - x ))" "$x"
-        fi
-    done | sort -n -k1,1 -k2,2 | head -n 4 | awk '{print $2}'
-}
-
-# ---------------------------------------------------------------- interval ---
-parse_interval() {
-    local value="$1" number unit
-    [[ "$value" =~ ^([0-9]+)([mh])$ ]] || return 1
-    number="${BASH_REMATCH[1]}"
-    unit="${BASH_REMATCH[2]}"
-    case "$unit" in
-        m) echo "$number" ;;
-        h) echo $((number * 60)) ;;
+# Classic cron cannot repeat every N hours exactly unless N divides 24.
+hours_supported() {
+    case " $ALLOWED_HOURS " in
+        *" $1 "*) return 0 ;;
+        *) return 1 ;;
     esac
 }
 
+cron_for_hours() {
+    case "$1" in
+        1)  echo "0 * * * *" ;;
+        24) echo "0 0 * * *" ;;
+        *)  echo "0 */$1 * * *" ;;
+    esac
+}
+
+parse_hours() {
+    local value="$1"
+    value="$(echo "$value" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')"
+    [[ "$value" =~ ^([0-9]+)h?$ ]] || return 1
+    echo "${BASH_REMATCH[1]}"
+}
+
 while true; do
-    if [[ -z "$INTERVAL" ]]; then
+    if [[ -z "$HOURS" ]]; then
         if [[ -t 0 ]]; then
-            printf 'Restart interval (e.g. 40m or 3h): '
-            read -r INTERVAL
+            printf 'Restart every how many hours? (1, 2, 3, 4, 6, 8, 12, 24): '
+            read -r HOURS
         else
-            die "--interval is required when the installer is not run interactively"
+            die "--hours is required when the installer is not run interactively"
         fi
     fi
-    INTERVAL="$(echo "$INTERVAL" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')"
 
-    if MINUTES="$(parse_interval "$INTERVAL")"; then
-        if (( MINUTES >= 5 && MINUTES <= 1440 )); then
-            if schedule_supported "$MINUTES"; then
-                break
-            fi
-            suggestions="$(nearest_supported "$MINUTES" | while read -r m; do format_interval "$m"; done | paste -sd' ' -)"
-            if [[ -t 0 ]]; then
-                echo "interval '$INTERVAL' has no exact classic cron form."
-                echo "try one of: $suggestions"
-                INTERVAL=""
-                continue
-            fi
-            die "interval '$INTERVAL' has no exact classic cron form; try: $suggestions"
-        else
-            if [[ -t 0 ]]; then
-                echo "interval '$INTERVAL' is out of range (5m to 24h)."
-                INTERVAL=""
-                continue
-            fi
-            die "interval '$INTERVAL' is out of range (5m to 24h)"
-        fi
-    else
+    if ! PARSED="$(parse_hours "$HOURS")"; then
         if [[ -t 0 ]]; then
-            echo "invalid interval '$INTERVAL': use minutes or hours, e.g. 40m or 3h."
-            INTERVAL=""
+            echo "invalid value '$HOURS': enter a number of hours, e.g. 3 or 6."
+            HOURS=""
             continue
         fi
-        die "invalid interval '$INTERVAL': use minutes or hours, e.g. 40m or 3h"
+        die "invalid value '$HOURS': enter a number of hours, e.g. 3 or 6"
     fi
+
+    if ! hours_supported "$PARSED"; then
+        if [[ -t 0 ]]; then
+            echo "'${PARSED}h' is not an exact cron hour interval."
+            echo "choose one of: $ALLOWED_HOURS"
+            HOURS=""
+            continue
+        fi
+        die "'${PARSED}h' is not an exact cron hour interval; choose one of: $ALLOWED_HOURS"
+    fi
+
+    HOURS="$PARSED"
+    break
 done
 
-SCHEDULE="$(cron_lines_for "$MINUTES")"
+SCHEDULE="$(cron_for_hours "$HOURS")"
 
 if [[ $PRINT_CRON -eq 1 ]]; then
     echo "$SCHEDULE"
@@ -255,9 +157,8 @@ case "$api_code" in
 esac
 
 echo
-echo "  interval : $INTERVAL"
-echo "  schedule :"
-while read -r line; do echo "             $line"; done <<< "$SCHEDULE"
+echo "  interval : every $HOURS hour(s)"
+echo "  schedule : $SCHEDULE"
 echo "  container: $CONTAINER"
 echo "  panel    : $API_URL"
 echo
@@ -285,24 +186,22 @@ fi
 
 cat > "$DEFAULTS" <<EOF
 # marzban-xray-restart settings (written by install.sh)
-INTERVAL="$INTERVAL"
+INTERVAL="${HOURS}h"
 MARZBAN_CONTAINER="$CONTAINER"
 MARZBAN_API_URL="$API_URL"
 #MARZBAN_SUDO_USER=panahi
 EOF
 chmod 644 "$DEFAULTS"
 
-{
-    echo "# marzban-xray-restart: $INTERVAL"
-    echo "SHELL=/bin/bash"
-    echo "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
-    while read -r line; do
-        echo "$line root $BIN"
-    done <<< "$SCHEDULE"
-} > "$CRON_FILE"
+cat > "$CRON_FILE" <<EOF
+# marzban-xray-restart: every ${HOURS}h
+SHELL=/bin/bash
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+$SCHEDULE root $BIN
+EOF
 chmod 644 "$CRON_FILE"
 
-# the previous version kept a tick state; it is not used any more
+# older versions used a tick state directory
 rm -rf /var/lib/marzban-xray-restart
 
 if ! systemctl is-active --quiet cron 2>/dev/null && ! systemctl is-active --quiet crond 2>/dev/null; then
@@ -318,7 +217,7 @@ Done.
   run now:      $BIN
   verify only:  $BIN --check
   log:          $LOG_FILE
-  change it:    edit $DEFAULTS and re-run install.sh
+  change it:    re-run install.sh with another number of hours
 
 EOF
 else
